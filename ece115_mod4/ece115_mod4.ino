@@ -80,12 +80,12 @@ unsigned long LTEDebug1 = 0;
 unsigned long LTEDebug2 = 0;
 
 const uint8_t speakerToneDelay = 5;
-bool speakerEmittingFlag = false;       // for overriding
+bool speakerEmittingFlag = false;       // to silence speaker
 
 // global vars for game logic
 int8_t score = -1;
 int currentRound = 0;
-bool timerActive = false;
+bool ballInPlay = false;
 bool IdleFlashScoreOn = false;
 bool nextRoundFlag = false;
 
@@ -135,28 +135,26 @@ void loop() {
     if(currentRound == 0){
       currentRound = 1;           // activate loop
       score = 0;                  // score from -1 to 0
-      timerActive = false;        // timer to increment score
+      ballInPlay = false;        // timer to increment score
       LTETimerScore = millis();   // timer score incrementer starts at the beginning of the round
       nextRoundFlag = true;
+      speakerEmittingFlag = false;
     }
 
     // spin motor + turn on actuators
 
-    // IR detector white house
-    if(/*IR WHITE HOUSE DETECTED*/false){
-      score += 5;
-    }
+    // IR detector white house (use interrupt pin)
 
     // INTERRUPT: increase round counter when IR sees losing ball; RISING EDGE
     // post interrupt, move ballToPlungerServo servo
     if(nextRoundFlag){
       ballToPlungerServo();
       nextRoundFlag = false;
-      timerActive = false;
+      ballInPlay = false;
     }
     
     // timer increasing score, one point every 5 seconds; NEED A WAY TO TURN BACK ON AFTER LOST (another ir sensor?)
-    if(waitUntilNextExecution(LTETimerScore,5000) /*&& timerActive*/){
+    if(waitUntilNextExecution(LTETimerScore,5000) && ballInPlay){
       score++;
     }
 
@@ -210,14 +208,14 @@ bool waitUntilNextExecution(unsigned long &lastTimeExecuted, unsigned long waitT
   }
 }
 
-// IR sensor interrupt functions
+// IR sensor interrupt functions; executes when ball is
 void PZloseInterrupt(){
-  if(waitUntilNextExecution(LTEIRLose,1000) && currentRound > 0){
+  if(waitUntilNextExecution(LTEIRLose,1000) && currentRound > 0 && ballInPlay){
     currentRound++;
-    timerActive = false;
+    ballInPlay = false;
     if(currentRound > 3){
-      currentRound = 0;
-      LTEInitializeGame = millis();
+      currentRound = 0;             // resets game; quit out of while loop
+      LTEInitializeGame = millis(); // reset timer here so score can display for 5 seconds
     }
     Serial.print("INTERRUPTED");
     nextRoundFlag = true;
@@ -226,12 +224,12 @@ void PZloseInterrupt(){
 
 void playfieldActive(){
   if(waitUntilNextExecution(LTEIRRamp,1000) && currentRound > 0){
-    timerActive = true;
+    ballInPlay = true;//!ballInPlay; // just in case the ball falls back into the plunger area
   }
 }
 
 void ballThroughLoop(){
-  if(waitUntilNextExecution(LTEIRLoop,1000) && currentRound > 0){
+  if(waitUntilNextExecution(LTEIRLoop,1000) && currentRound > 0 && ballInPlay){
     score += 5;
   }
 }
