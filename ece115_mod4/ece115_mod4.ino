@@ -1,4 +1,8 @@
+#include <SoftwareSerial.h>
 #include <Servo.h>
+
+// Mega Pins 50 and 51 DO support Pin-Change Interrupts, so SoftwareSerial will work here!
+SoftwareSerial BoardSerial(50, 51); 
 
 const uint8_t SERPin = 4;
 const uint8_t RCLKPin = 3;
@@ -13,60 +17,11 @@ const uint8_t IRLoop = 21;
 const uint8_t speakerPin = 39;
 
 byte numberToDisplay[10] = {
-  B11111100,
-  B01100000,
-  B11011010,
-  B11110010,
-  B01100110,
-  B10110110,
-  B10111110,
-  B11100000,
-  B11111110,
-  B11110110,
+  B11111100, B01100000, B11011010, B11110010, B01100110,
+  B10110110, B10111110, B11100000, B11111110, B11110110,
 };
-// end 7seg proprietary stuff
 
-// OOP approach of nonblocking code:
-/*
-  class NonblockingTimer{
-    unsigned long lastTimeExecuted = 0;
-  public:
-    bool msUntilNextExecution(unsigned long waitTime){
-      if(millis() - lastTimeExecuted > waitTime){
-        lastTimeExecuted = millis();
-        return true;
-      } else {
-        return false;
-      }
-    }
-  };
-
-
-  // instantiate timer variables
-  NonblockingTimer someVarTimer;
-  NonblockingTimer anotherVarTimer;
-  // uses 3680
-  // gv uses 232 dyn
-*/
-
-
-
-/*
-  on startup; wait 3 seconds (intermission time; maybe have some idle animation for the 7seg display)
-
-  go into round x
-  - move downramp servo up, then down to let in ball
-  - spin the motor (?) / other actuators on the playfield, white house detector on
-
-  go to next round through ir detector in downramp area
-
-  after y number of rounds, resets
-*/
-
-
-// uses 3600
-// gv uses 224 dyn
-// LTE: Last Time Executed; needed for nonblocking code
+// Timers for non-blocking execution
 unsigned long LTEInitializeGame = 0;
 unsigned long LTEFlashingScore = 0;
 unsigned long LTETimerScore = 0;
@@ -75,130 +30,171 @@ unsigned long LTEIRRamp = 0;
 unsigned long LTEIRLoop = 0;
 unsigned long LTESpeakerToneWait = 0;
 unsigned long LTESpeakerOn = 0;
+unsigned long LTEDisplay = 0;
 
 unsigned long LTEDebug1 = 0;
 unsigned long LTEDebug2 = 0;
 
 const uint8_t speakerToneDelay = 5;
-bool speakerEmittingFlag = false;       // to silence speaker
+bool speakerEmittingFlag = false;       
 
-// global vars for game logic
-int8_t score = -1;
-int currentRound = 0;
-bool ballInPlay = false;
+// Global vars for game logic (using volatile for variables modified inside interrupts)
+int score = -1; 
+volatile int currentRound = 0;
+int numRounds = 3;
+volatile bool ballInPlay = false; // Replaces timerActive from v1
 bool IdleFlashScoreOn = false;
-bool nextRoundFlag = false;
+volatile bool nextRoundFlag = false;
+bool gameOn = false;
+volatile bool roundsOver = false;
+bool rightOn = false; // Used for non-blocking multiplexing
+
+// Interrupt debugging booleans
+volatile bool debugPZInterrupt = false;
+volatile bool debugPlayfieldActiveIRSensor = false;
+volatile bool debugLoopIRSensor = false;
 
 Servo ballGates;
 const uint8_t ballGatesPWMpin = 5;
-const int ballGateDelay = 250; // adjust if needed
+const int ballGateDelay = 250; 
+
+// Function Prototypes
+bool waitUntilNextExecution(unsigned long &lastTimeExecuted, unsigned long waitTime);
+void PZloseInterrupt();
+void playfieldActive();
+void ballThroughLoop();
+void ballToPlungerServo();
+void speakerToneContinuous(uint8_t tone, int toneDuration);
+void outputDisplay(uint8_t binaryInput);
+void intToDisplay(int inputInt);
+void loopingAnimation();
 
 void setup() {
-  // put your setup code here, to run once:
   Serial.begin(9600);
-  pinMode(LED_BUILTIN,OUTPUT);
+  pinMode(LED_BUILTIN, OUTPUT);
 
-  // shift register pins for 7seg
-  pinMode(SERPin,OUTPUT);
-  pinMode(RCLKPin,OUTPUT);
-  pinMode(SRCLKPin,OUTPUT);
-  // writing HIGH to the bjt base turns each corresponding display
-  pinMode(SegLeftEnablePin,OUTPUT);
-  pinMode(SegRightEnablePin,OUTPUT);
+  pinMode(SERPin, OUTPUT);
+  pinMode(RCLKPin, OUTPUT);
+  pinMode(SRCLKPin, OUTPUT);
+  pinMode(SegLeftEnablePin, OUTPUT);
+  pinMode(SegRightEnablePin, OUTPUT);
 
-  // Various IR input pins (interrupt compatible pins)
-  pinMode(IRLosePin,INPUT_PULLUP);
-  pinMode(IRRampUpPin,INPUT_PULLUP);
-  pinMode(IRLoop,INPUT_PULLUP);
+  pinMode(IRLosePin, INPUT_PULLUP);
+  pinMode(IRRampUpPin, INPUT_PULLUP);
+  pinMode(IRLoop, INPUT_PULLUP);
+  
   attachInterrupt(digitalPinToInterrupt(IRLosePin), PZloseInterrupt, RISING);
   attachInterrupt(digitalPinToInterrupt(IRRampUpPin), playfieldActive, RISING);
   attachInterrupt(digitalPinToInterrupt(IRLoop), ballThroughLoop, RISING);
 
-  pinMode(speakerPin,OUTPUT);
+  pinMode(speakerPin, OUTPUT);
 
   ballGates.attach(ballGatesPWMpin);
   ballGates.write(0);
+
+  BoardSerial.begin(9600);   
+  Serial.println("Master Scoreboard Board Initialized. Waiting for data...");
 }
 
 void loop() {
-  // beginning of game; wait 5 seconds w idle animation (see below)
-  while(waitUntilNextExecution(LTEInitializeGame,5000) || currentRound > 0){
-    // active game loop
-    if(waitUntilNextExecution(LTEDebug1,500)){
+
+  ////////////////////////// DEBUGGING LOGIC ////////////////////////
+  if(debugPZInterrupt) {
+    Serial.print("\n\nPiazzo Sensor INTERRUPT called, round over...\n\n");
+    debugPZInterrupt = false;
+  }
+  if(debugPlayfieldActiveIRSensor) {
+    Serial.print("\n\nPlayfield IR sensor INTERRUPT called, playfield is now active...\n\n");
+    debugPlayfieldActiveIRSensor = false;
+  }
+  if(debugLoopIRSensor) {
+    Serial.print("\n\nLoop IR sensor INTERRUPT called, increasing score...\n\n");
+    debugLoopIRSensor = false;
+  }
+  ///////////////////////////////////////////////////////////////////
+
+  // Start initialization sequence if needed
+  if(currentRound == 0 && !roundsOver && !gameOn){
+    currentRound = 1;           
+    score = 0;                  
+    ballInPlay = false;        
+    LTETimerScore = millis();   
+    nextRoundFlag = true;
+    gameOn = true;
+  }
+
+  /////////////////////////////// MAIN GAME LOGIC ////////////////////////////////////
+  if(gameOn && !roundsOver) {
+    
+    if(waitUntilNextExecution(LTEDebug1, 500)){
       Serial.println("game running");
       Serial.println("current round: " + String(currentRound));
-      // Serial.println("IR LOSE PIN reading: " + String(digitalRead(IRLosePin)));
-      // Serial.println(speakerEmittingFlag);  
-    }
-    
-    //initial actions of the first round
-    if(currentRound == 0){
-      currentRound = 1;           // activate loop
-      score = 0;                  // score from -1 to 0
-      ballInPlay = false;        // timer to increment score
-      LTETimerScore = millis();   // timer score incrementer starts at the beginning of the round
-      nextRoundFlag = true;
-      speakerEmittingFlag = false;
     }
 
-    // spin motor + turn on actuators
-
-    // IR detector white house (use interrupt pin)
-
-    // INTERRUPT: increase round counter when IR sees losing ball; RISING EDGE
-    // post interrupt, move ballToPlungerServo servo
     if(nextRoundFlag){
+      Serial.print("\n\nActivating plunger servo mechanism...\n\n");
       ballToPlungerServo();
       nextRoundFlag = false;
-      ballInPlay = false;
+      ballInPlay = false; 
     }
     
-    // timer increasing score, one point every 5 seconds; NEED A WAY TO TURN BACK ON AFTER LOST (another ir sensor?)
-    if(waitUntilNextExecution(LTETimerScore,5000) && ballInPlay){
+    // Time-based scoring
+    if(waitUntilNextExecution(LTETimerScore, 5000) && ballInPlay){
       score++;
     }
 
-    intToDisplay(score);
+    // Read Bopper/Target data from the other board
+    if (BoardSerial.available() > 0) {
+      char incomingByte = BoardSerial.read(); 
+      
+      switch (incomingByte) {
+        case '1': score += 3; Serial.println("Bopper 1 Hit! +3 pts"); break;
+        case '2': score += 3; Serial.println("Bopper 2 Hit! +3 pts"); break;
+        case '3': score += 3; Serial.println("Bopper 3 Hit! +3 pts"); break;
+        case '4': score += 3; Serial.println("Target 4 Hit! +3 pts"); break;
+        default: break;
+      }
+      Serial.print("Current Score: ");
+      Serial.println(score);
+    }
 
-    // singy songy type shit with buzzer?
+    // Continuously update display in a non-blocking way
+    if(waitUntilNextExecution(LTEDisplay, 8)) {
+      intToDisplay(score);
+    }
   }
+  /////////////////////////// END OF MAIN GAME LOGIC /////////////////////////////////
 
-  ////////////////////////////////////////////////// END OF MAIN GAME LOOP
 
-  if(waitUntilNextExecution(LTEDebug2,500)){
-    Serial.println("idling");
-    Serial.println("");
-    Serial.println(speakerEmittingFlag);
-  }
-
-  speakerToneContinuous(1,50); // testing to see if theres any sound
-
-  // turn off actuators + motors here?
-  // if game isnt running, idle animations will run here:
-  if(score == -1){
-    // machine just turned on, have some idle animation playing in the 7seg displays
-    if(waitUntilNextExecution(LTEFlashingScore,100)){
+  /////////////////////////// IDLE & GAME OVER STATE /////////////////////////////////
+  if(!gameOn && !roundsOver){
+    // Machine just turned on, waiting for round 1
+    if(waitUntilNextExecution(LTEFlashingScore, 100)){
       loopingAnimation();
     }
-  } else {
-    // machine has already been played, flash the score every qtr second
-    if(waitUntilNextExecution(LTEFlashingScore,250)){
+  } 
+  
+  if(roundsOver){
+    // Game over, flash the final score
+    if(waitUntilNextExecution(LTEFlashingScore, 250)){
       IdleFlashScoreOn = !IdleFlashScoreOn;
     }
+    
     if(IdleFlashScoreOn){
-      intToDisplay(score);
+      if(waitUntilNextExecution(LTEDisplay, 8)) {
+        intToDisplay(score);
+      }
     } else {
       digitalWrite(SegRightEnablePin, LOW);
       digitalWrite(SegLeftEnablePin, LOW);
     }
   }
+  ////////////////////////////////////////////////////////////////////////////////////
 
-}
+  speakerToneContinuous(1, 50); 
+} 
 
-/* 
-Returns `true` when waitTime amount of milliseconds has passed.
-Each conditional this is embedded in needs its own corresponding "lastTimeExecuted" variable
-*/
+// Utility Functions
 bool waitUntilNextExecution(unsigned long &lastTimeExecuted, unsigned long waitTime){
   if(millis() - lastTimeExecuted > waitTime){
     lastTimeExecuted = millis();
@@ -208,87 +204,81 @@ bool waitUntilNextExecution(unsigned long &lastTimeExecuted, unsigned long waitT
   }
 }
 
-// IR sensor interrupt functions; executes when ball is
+// IR sensor interrupt functions
 void PZloseInterrupt(){
-  if(waitUntilNextExecution(LTEIRLose,1000) && currentRound > 0 && ballInPlay){
+  if(waitUntilNextExecution(LTEIRLose, 1000) && currentRound > 0 && ballInPlay){
     currentRound++;
     ballInPlay = false;
-    if(currentRound > 3){
-      currentRound = 0;             // resets game; quit out of while loop
-      LTEInitializeGame = millis(); // reset timer here so score can display for 5 seconds
+    
+    if(currentRound > numRounds){
+      roundsOver = true;
+      gameOn = false;
+      currentRound = 0;             
+      LTEInitializeGame = millis(); 
     }
-    Serial.print("INTERRUPTED");
+    
+    debugPZInterrupt = true;
     nextRoundFlag = true;
   }
 }
 
 void playfieldActive(){
-  if(waitUntilNextExecution(LTEIRRamp,1000) && currentRound > 0){
-    ballInPlay = true;//!ballInPlay; // just in case the ball falls back into the plunger area
+  if(waitUntilNextExecution(LTEIRRamp, 1000) && currentRound > 0){
+    ballInPlay = true; 
   }
+  debugPlayfieldActiveIRSensor = true;
 }
 
 void ballThroughLoop(){
-  if(waitUntilNextExecution(LTEIRLoop,1000) && currentRound > 0 && ballInPlay){
+  if(waitUntilNextExecution(LTEIRLoop, 1000) && currentRound > 0 && ballInPlay){
     score += 5;
   }
+  debugLoopIRSensor = true;
 }
 
-// blocking code allowing ball to plunger
 void ballToPlungerServo(){
   ballGates.write(40);
   delay(ballGateDelay);
   ballGates.write(0);
 }
 
-//
-void speakerToneContinuous(uint8_t tone,int toneDuration){
+void speakerToneContinuous(uint8_t tone, int toneDuration){
   static bool speakerOn = false;
-  if(waitUntilNextExecution(LTESpeakerToneWait,tone) && speakerEmittingFlag){
-    if(speakerOn){
-      digitalWrite(speakerPin,speakerOn);
-      speakerOn = false;
-    } else {
-      digitalWrite(speakerPin,speakerOn);
-      speakerOn = true;
-    }
+  if(waitUntilNextExecution(LTESpeakerToneWait, tone) && speakerEmittingFlag){
+    speakerOn = !speakerOn;
+    digitalWrite(speakerPin, speakerOn);
   }
 
-  if(waitUntilNextExecution(LTESpeakerOn,toneDuration)){
+  if(waitUntilNextExecution(LTESpeakerOn, toneDuration)){
     speakerEmittingFlag = !speakerEmittingFlag;
   }
 }
 
-void speakerToneDiscrete(uint8_t tone, int toneDuration, uint8_t pulses){
-
-}
-
-//display functions
 void outputDisplay(uint8_t binaryInput){
-  // Outputs A-H from left to right according to binary input
-  digitalWrite(RCLKPin,LOW);
-  shiftOut(SERPin,SRCLKPin,LSBFIRST,binaryInput);
-  digitalWrite(RCLKPin,HIGH);
+  digitalWrite(RCLKPin, LOW);
+  shiftOut(SERPin, SRCLKPin, LSBFIRST, binaryInput);
+  digitalWrite(RCLKPin, HIGH);
 }
 
-void intToDisplay(int inputInt){
-  // displays an integer from 0-99 onto the 7seg displays (must be nonblocking, continuously looped/ran)
-  outputDisplay(numberToDisplay[inputInt % 10]);
-  digitalWrite(SegRightEnablePin,HIGH); // turning on BJT for the right 7seg (LSB display)
-  delay(1);
-  //quit here; have bulshit run here; therefore no delays
-  digitalWrite(SegRightEnablePin,LOW); 
-  outputDisplay(numberToDisplay[(inputInt / 10) % 10]);
-  digitalWrite(SegLeftEnablePin,HIGH); // turning on BJT for the left 7seg (MSB display)
-  delay(1);
-  // have bulshit run here; therefore no delays
-  digitalWrite(SegLeftEnablePin,LOW);
+// Merged non-blocking display code: takes the int, and uses the rightOn boolean toggle
+void intToDisplay(int inputInt) {
+  if(rightOn) {
+    digitalWrite(SegRightEnablePin, LOW); 
+    outputDisplay(numberToDisplay[(inputInt / 10) % 10]);
+    digitalWrite(SegLeftEnablePin, HIGH);
+    rightOn = false;
+  } else {
+    digitalWrite(SegLeftEnablePin, LOW);
+    outputDisplay(numberToDisplay[inputInt % 10]);
+    digitalWrite(SegRightEnablePin, HIGH);
+    rightOn = true;
+  }
 }
 
 void loopingAnimation(){
   static uint8_t outDisplay = B10000000;
-  digitalWrite(SegRightEnablePin,HIGH);
-  digitalWrite(SegLeftEnablePin,HIGH);
+  digitalWrite(SegRightEnablePin, HIGH);
+  digitalWrite(SegLeftEnablePin, HIGH);
   if(outDisplay != B00000100){
     outDisplay = outDisplay >> 1;
   } else {
